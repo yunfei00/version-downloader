@@ -33,8 +33,14 @@ class DirectoryCrawler:
             visited_dirs.add(current_url)
 
             log_callback(f"扫描目录: {current_url}")
-            response = requests.get(current_url, timeout=self.timeout)
-            response.raise_for_status()
+            try:
+                response = requests.get(current_url, timeout=self.timeout)
+                response.raise_for_status()
+            except requests.RequestException as exc:
+                if current_url == normalized:
+                    raise
+                log_callback(f"扫描目录失败: {current_url}: {exc}")
+                continue
             content_type = response.headers.get("Content-Type", "")
             if "text/html" not in content_type and "application/xhtml" not in content_type:
                 continue
@@ -61,7 +67,7 @@ class DirectoryCrawler:
                     continue
 
                 rel_path = unquote(parsed.path[len(root.path):]).lstrip("/")
-                if not rel_path:
+                if not rel_path or any(p in ("..", ".") or ":" in p for p in rel_path.replace("\\", "/").split("/")):
                     continue
 
                 if parsed.path.endswith("/"):

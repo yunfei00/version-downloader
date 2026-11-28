@@ -45,7 +45,7 @@ class FileDownloader:
         log_callback(f"下载: {task.file_url}")
         downloaded = 0
         try:
-            with requests.get(task.file_url, stream=True, timeout=self.timeout) as response:
+            with requests.get(task.file_url, stream=True, timeout=self.timeout, headers={"Accept-Encoding": "identity"}) as response:
                 response.raise_for_status()
                 total = int(response.headers.get("Content-Length", "0") or 0)
                 if total > 0:
@@ -65,6 +65,8 @@ class FileDownloader:
                         if total > 0:
                             progress = int(downloaded * 100 / total)
                             progress_callback(task.index, min(100, progress))
+                if total > 0 and downloaded != total:
+                    raise IOError(f"文件大小不一致: {downloaded}/{total}")
         except Exception:
             if temp_path.exists():
                 temp_path.unlink()
