@@ -14,4 +14,11 @@ class DownloadTask:
     progress: int = 0
 
     def local_path(self, root_dir: Path) -> Path:
-        return root_dir.joinpath(*Path(self.relative_path).parts)
+        root = root_dir.resolve()
+        relative = Path(self.relative_path)
+        if relative.is_absolute() or relative.drive or any(p == ".." or ":" in p for p in relative.parts):
+            raise ValueError("不安全的下载路径")
+        target = (root / relative).resolve()
+        if target == root or not target.is_relative_to(root):
+            raise ValueError("下载路径超出目标目录")
+        return target
