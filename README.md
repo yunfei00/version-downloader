@@ -27,14 +27,18 @@
 
 ### 1) 安装依赖
 
+先安装 [uv](https://docs.astral.sh/uv/getting-started/installation/)，然后在项目根目录执行：
+
 ```bash
-python -m pip install -r requirements.txt
+uv sync
 ```
+
+uv 自动管理 Python 3.11 和 `.venv`。首次同步生成 `uv.lock`，请将其提交到 Git。已有锁文件时使用 `uv sync --locked`。
 
 ### 2) 启动程序
 
 ```bash
-python main.py
+uv run python main.py
 ```
 
 ## 简单自测（本地 HTTP 目录）
@@ -45,8 +49,7 @@ python main.py
 2. 启动本地 HTTP 服务：
 
 ```bash
-cd test-data
-python -m http.server 8000
+uv run python -m http.server 8000 --directory test-data
 ```
 
 3. 启动本工具后输入：
@@ -68,7 +71,7 @@ python -m http.server 8000
 工作流会在 `windows-latest` 上执行以下步骤：
 
 1. 使用 Python 3.11
-2. 安装 `requirements.txt` 依赖
+2. 使用 uv 同步项目依赖
 3. 运行 PyInstaller 打包：
    - 输出文件名：`VersionDownloader.exe`
    - 产物路径：`dist/VersionDownloader.exe`
@@ -77,6 +80,13 @@ python -m http.server 8000
    - Release body：`Auto build release`
 5. 自动上传 Release Asset：
    - 文件名：`VersionDownloader.exe`
+
+## 本地 Windows 打包
+
+```powershell
+uv sync
+uv run pyinstaller --noconfirm --onefile --windowed --name VersionDownloader --collect-all PySide6 main.py
+```
 
 ## 如何创建 tag 发布版本
 
