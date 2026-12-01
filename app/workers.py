@@ -36,6 +36,10 @@ class DownloadManagerWorker(QObject):
         self._downloaded_bytes = 0
         self._start_time = 0.0
         self._last_emit = 0.0
+        self._scan_counts = (0, 0, 0)
+        self._completed_files = 0
+        self._scanning = False
+        self.client = client
 
     def cancel(self) -> None:
         self._cancelled = True
@@ -59,9 +63,13 @@ class DownloadManagerWorker(QObject):
         self.stats.emit(
             {
                 "phase": phase,
-                "file_count": len(self.tasks),
+                "file_count": self._scan_counts[0] if self._scanning else len(self.tasks),
+                "scanned_dirs": self._scan_counts[1],
+                "pending_dirs": self._scan_counts[2],
+                "completed_files": self._completed_files,
+                "scanning": self._scanning,
                 "known_total_bytes": total_known,
-                "unknown_files": unknown_count,
+                "unknown_files": self._scan_counts[0] if self._scanning else unknown_count,
                 "downloaded_bytes": self._downloaded_bytes,
                 "speed_bps": speed,
                 "elapsed_seconds": int(elapsed),
@@ -69,22 +77,30 @@ class DownloadManagerWorker(QObject):
             }
         )
 
+    def _scan_progress(self, files, completed, pending):
+        self._scan_counts = (files, completed, pending)
+        self._emit_stats("扫描中")
+
     def _on_chunk(self, chunk_len: int) -> None:
         self._downloaded_bytes += chunk_len
         self._emit_stats("下载中")
 
     @Slot()
     def run(self) -> None:
+        self._start_time = time.time()
         phase = "待命"
         self.log.emit("SSL: " + ("警告：本次任务跳过证书验证" if self.verify is False else "证书验证已开启"))
         try:
             if self.run_mode in ("scan_only", "scan_then_download"):
                 phase = "扫描中"
-                result = self.crawler.crawl(self.base_url, self._should_cancel, self.log.emit)
+                self._scanning = True
+                self._emit_stats("扫描中", force=True)
+                result = self.crawler.crawl(self.base_url, self._should_cancel, self.log.emit, self._scan_progress)
                 self.tasks = [
                     DownloadTask(index=i + 1, relative_path=item["relative_path"], file_url=item["url"], size=item.get("size"))
                     for i, item in enumerate(result)
                 ]
+                self._scanning = False
                 self.tasks_ready.emit(self.tasks)
                 self._emit_stats("扫描中", force=True)
 
@@ -113,10 +129,11 @@ class DownloadManagerWorker(QObject):
                         bytes_callback=self._on_chunk,
                         log_callback=self.log.emit,
                     )
+                    self._completed_files += 1
                     self.item_status.emit(task.index, status)
                     self._emit_stats("下载中", force=True)
 
-            self._emit_stats("已完成", force=True)
+            self._emit_stats("扫描完成" if self.run_mode == "scan_only" else "已完成", force=True)
         except CrawlCancelled as exc:
             self.log.emit(str(exc))
             self._emit_stats("已取消", force=True)
@@ -130,4 +147,5 @@ class DownloadManagerWorker(QObject):
             self.error.emit(f"{phase}失败: {exc}")
             self._emit_stats("失败", force=True)
         finally:
+            self.client.close()
             self.finished.emit()
