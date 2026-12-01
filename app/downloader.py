@@ -33,7 +33,14 @@ class FileDownloader:
         final_path = task.local_path(root_dir)
         final_path.parent.mkdir(parents=True, exist_ok=True)
 
-        if final_path.exists() and task.size is not None and final_path.stat().st_size == task.size:
+        if final_path.exists() and not task.size_confirmed:
+            with self.client.request("HEAD", task.file_url, timeout=self.timeout) as response:
+                length = response.headers.get("Content-Length")
+                if response.ok and length and length.isdigit():
+                    task.size = int(length)
+                    task.size_confirmed = True
+                    size_callback(task.index, task.size)
+        if final_path.exists() and task.size_confirmed and task.size is not None and final_path.stat().st_size == task.size:
             progress_callback(task.index, 100)
             bytes_callback(task.size)
             log_callback(f"跳过(大小一致): {task.relative_path}")
@@ -51,6 +58,7 @@ class FileDownloader:
                 total = int(response.headers.get("Content-Length", "0") or 0)
                 if total > 0:
                     task.size = total
+                    task.size_confirmed = True
                     size_callback(task.index, task.size)
 
                 with temp_path.open("wb") as file_handle:
@@ -72,5 +80,8 @@ class FileDownloader:
             raise
 
         temp_path.replace(final_path)
+        task.size = downloaded
+        task.size_confirmed = True
+        size_callback(task.index, downloaded)
         progress_callback(task.index, 100)
         return "已完成", downloaded
