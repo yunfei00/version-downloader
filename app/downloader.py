@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import requests
+from app.tls import TLSClient
 
 from app.models import DownloadTask
 
@@ -12,8 +12,9 @@ class DownloadCancelled(Exception):
 
 
 class FileDownloader:
-    def __init__(self, timeout: tuple[int, int] = (8, 30), chunk_size: int = 1024 * 128) -> None:
+    def __init__(self, timeout: tuple[int, int] = (8, 30), chunk_size: int = 1024 * 128, client: TLSClient | None = None) -> None:
         self.timeout = timeout
+        self.client = client or TLSClient()
         self.chunk_size = chunk_size
 
     def download(
@@ -45,7 +46,7 @@ class FileDownloader:
         log_callback(f"下载: {task.file_url}")
         downloaded = 0
         try:
-            with requests.get(task.file_url, stream=True, timeout=self.timeout) as response:
+            with self.client.request("GET", task.file_url, stream=True, timeout=self.timeout) as response:
                 response.raise_for_status()
                 total = int(response.headers.get("Content-Length", "0") or 0)
                 if total > 0:
