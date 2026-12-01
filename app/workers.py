@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import time
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+from threading import Lock
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal, Slot
@@ -22,7 +24,7 @@ class DownloadManagerWorker(QObject):
     error = Signal(str)
     finished = Signal()
 
-    def __init__(self, base_url: str, tasks: list[DownloadTask], save_dir: str, run_mode: str, verify: bool | str = True) -> None:
+    def __init__(self, base_url: str, tasks: list[DownloadTask], save_dir: str, run_mode: str, verify: bool | str = True, download_workers: int = 4) -> None:
         super().__init__()
         self.base_url = base_url
         self.tasks = tasks
@@ -30,6 +32,9 @@ class DownloadManagerWorker(QObject):
         self.run_mode = run_mode
         self._cancelled = False
         self.verify = verify
+        self.download_workers = max(1, min(8, int(download_workers)))
+        self._lock = Lock()
+        self._failures = 0
         client = TLSClient(base_url, verify)
         self.crawler = DirectoryCrawler(client=client)
         self.downloader = FileDownloader(client=client)
@@ -96,8 +101,18 @@ class DownloadManagerWorker(QObject):
         self._emit_stats("扫描中")
 
     def _on_chunk(self, chunk_len: int) -> None:
-        self._downloaded_bytes += chunk_len
-        self._emit_stats("下载中")
+        with self._lock:
+            self._downloaded_bytes += chunk_len
+
+    def _download_one(self, task):
+        return self.downloader.download(
+            task=task, root_dir=self.save_root,
+            should_cancel=self._should_cancel,
+            progress_callback=self.item_progress.emit,
+            size_callback=self.item_size.emit,
+            bytes_callback=self._on_chunk,
+            log_callback=self.log.emit,
+        )
 
     @Slot()
     def run(self) -> None:
@@ -127,26 +142,43 @@ class DownloadManagerWorker(QObject):
                 phase = "下载中"
                 self._start_time = time.time()
                 self._emit_stats("下载中", force=True)
-                for task in self.tasks:
+                self.log.emit(f"并发下载线程数: {self.download_workers}")
+                with ThreadPoolExecutor(max_workers=self.download_workers) as pool:
+                    iterator = iter(self.tasks)
+                    pending = {}
+                    def schedule():
+                        if self._should_cancel():
+                            return
+                        task = next(iterator, None)
+                        if task is not None:
+                            self.item_status.emit(task.index, "下载中")
+                            pending[pool.submit(self._download_one, task)] = task
+                    for _ in range(self.download_workers):
+                        schedule()
+                    while pending:
+                        done, _ = wait(pending, timeout=0.2, return_when=FIRST_COMPLETED)
+                        for future in done:
+                            task = pending.pop(future)
+                            try:
+                                status, _ = future.result()
+                            except DownloadCancelled:
+                                status = "已取消"
+                            except Exception as exc:
+                                status = "失败"
+                                self._failures += 1
+                                self.log.emit(f"下载失败 {task.relative_path}: {exc}")
+                            self._completed_files += 1
+                            self.item_status.emit(task.index, status)
+                            if not self._should_cancel():
+                                schedule()
+                        self._emit_stats("下载中", force=bool(done))
                     if self._should_cancel():
-                        self.log.emit("任务已取消: 用户在下载阶段取消")
-                        self.item_status.emit(task.index, "已取消")
                         self._emit_stats("已取消", force=True)
                         return
-                    self.item_status.emit(task.index, "下载中")
-                    status, _bytes = self.downloader.download(
-                        task=task,
-                        root_dir=self.save_root,
-                        should_cancel=self._should_cancel,
-                        progress_callback=self.item_progress.emit,
-                        size_callback=self.item_size.emit,
-                        bytes_callback=self._on_chunk,
-                        log_callback=self.log.emit,
-                    )
-                    self._completed_files += 1
-                    self.item_status.emit(task.index, status)
-                    self._emit_stats("下载中", force=True)
-
+                if self._failures:
+                    self.error.emit(f"{self._failures} 个文件下载失败，请查看日志")
+                    self._emit_stats("部分失败", force=True)
+                    return
             self._emit_stats("扫描完成" if self.run_mode == "scan_only" else "已完成", force=True)
         except CrawlCancelled as exc:
             self.log.emit(str(exc))
