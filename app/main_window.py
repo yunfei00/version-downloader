@@ -159,6 +159,7 @@ class MainWindow(QMainWindow):
 
     def on_finished(self) -> None:
         self.scan_btn.setEnabled(True); self.download_btn.setEnabled(True); self.cancel_btn.setEnabled(False)
+        self.ssl_check.setChecked(True)
         if self._download_start_at:
             self._log(f"下载流程结束，总耗时: {self._format_duration(int(time.time()-self._download_start_at))}")
             self._download_start_at = None
