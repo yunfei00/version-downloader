@@ -37,6 +37,8 @@ class DownloadManagerWorker(QObject):
         self._start_time = 0.0
         self._last_emit = 0.0
         self._scan_counts = (0, 0, 0)
+        self._scan_bytes = 0
+        self._scan_unknown = 0
         self._completed_files = 0
         self._scanning = False
         self.client = client
@@ -56,9 +58,18 @@ class DownloadManagerWorker(QObject):
         unknown_count = sum(1 for task in self.tasks if task.size is None)
         elapsed = max(0.0, now - self._start_time) if self._start_time else 0.0
         speed = (self._downloaded_bytes / elapsed) if elapsed > 0 else 0.0
+        if self._scanning:
+            total_known, unknown_count = self._scan_bytes, self._scan_unknown
+        count = self._scan_counts[0] if self._scanning else len(self.tasks)
+        known_count = count - unknown_count
+        estimated_total = total_known + int(total_known / known_count * unknown_count) if known_count else None
         eta = None
-        if unknown_count == 0 and speed > 0 and total_known >= self._downloaded_bytes:
-            eta = int((total_known - self._downloaded_bytes) / speed)
+        if phase == "下载中" and self._completed_files > 0:
+            eta = max(1, int(elapsed / self._completed_files * (count - self._completed_files))) if count > self._completed_files else 0
+        elif phase == "下载中" and speed > 0 and estimated_total is not None:
+            eta = max(1, int(max(0, estimated_total - self._downloaded_bytes) / speed))
+        elif phase == "已完成":
+            eta = 0
 
         self.stats.emit(
             {
@@ -69,7 +80,9 @@ class DownloadManagerWorker(QObject):
                 "completed_files": self._completed_files,
                 "scanning": self._scanning,
                 "known_total_bytes": total_known,
-                "unknown_files": self._scan_counts[0] if self._scanning else unknown_count,
+                "unknown_files": unknown_count,
+                "estimated_total_bytes": estimated_total,
+                "size_estimated": self._scanning or any(not t.size_confirmed for t in self.tasks),
                 "downloaded_bytes": self._downloaded_bytes,
                 "speed_bps": speed,
                 "elapsed_seconds": int(elapsed),
@@ -77,8 +90,9 @@ class DownloadManagerWorker(QObject):
             }
         )
 
-    def _scan_progress(self, files, completed, pending):
+    def _scan_progress(self, files, completed, pending, known_bytes, unknown):
         self._scan_counts = (files, completed, pending)
+        self._scan_bytes, self._scan_unknown = known_bytes, unknown
         self._emit_stats("扫描中")
 
     def _on_chunk(self, chunk_len: int) -> None:
