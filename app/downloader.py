@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import requests
 
 from app.tls import TLSClient
 
@@ -34,12 +35,15 @@ class FileDownloader:
         final_path.parent.mkdir(parents=True, exist_ok=True)
 
         if final_path.exists() and not task.size_confirmed:
-            with self.client.request("HEAD", task.file_url, timeout=self.timeout) as response:
-                length = response.headers.get("Content-Length")
-                if response.ok and length and length.isdigit():
-                    task.size = int(length)
-                    task.size_confirmed = True
-                    size_callback(task.index, task.size)
+            try:
+                with self.client.request("HEAD", task.file_url, timeout=self.timeout) as response:
+                    length = response.headers.get("Content-Length")
+                    if response.ok and length and length.isdigit():
+                        task.size = int(length)
+                        task.size_confirmed = True
+                        size_callback(task.index, task.size)
+            except requests.exceptions.RequestException as exc:
+                log_callback(f"HEAD 大小检查失败，尝试 GET: {task.relative_path}: {exc}")
         if final_path.exists() and task.size_confirmed and task.size is not None and final_path.stat().st_size == task.size:
             progress_callback(task.index, 100)
             bytes_callback(task.size)
@@ -79,6 +83,9 @@ class FileDownloader:
                 temp_path.unlink()
             raise
 
+        if total > 0 and downloaded != total:
+            temp_path.unlink(missing_ok=True)
+            raise requests.exceptions.ChunkedEncodingError(f"文件长度不匹配: {downloaded}/{total}")
         temp_path.replace(final_path)
         task.size = downloaded
         task.size_confirmed = True
