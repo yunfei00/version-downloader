@@ -211,14 +211,18 @@ class MainWindow(QMainWindow):
         self.file_count_label.setText(f"文件总数: {payload['file_count']}")
         known = self.format_size(payload['known_total_bytes'])
         unknown = payload['unknown_files']
-        total_text = known if unknown == 0 else f"{known} + {unknown} 个未知文件"
-        self.total_size_label.setText(f"总大小: {total_text}")
+        estimate = payload.get("estimated_total_bytes")
+        approximate = payload.get("size_estimated", False) or unknown > 0
+        total_text = self.format_size(estimate) if estimate is not None else known
+        if unknown:
+            total_text += f"（{unknown} 个未标注大小）"
+        self.total_size_label.setText(f"{'预计总大小' if approximate else '总大小'}: {total_text}")
         self.downloaded_size_label.setText(f"已下载大小: {self.format_size(payload['downloaded_bytes'])}")
         speed = payload['speed_bps']
         self.speed_label.setText(f"当前速度: {self.format_size(int(speed))}/s" if speed > 0 else "当前速度: 未知")
         self.elapsed_label.setText(f"已用时间: {self._format_duration(payload['elapsed_seconds'])}")
         eta = payload['eta_seconds']
-        self.eta_label.setText(f"预计剩余时间: {self._format_duration(eta)}" if eta is not None else "预计剩余时间: 未知")
+        self.eta_label.setText(f"预计剩余时间: 约 {self._format_duration(eta)}" if eta is not None else "预计剩余时间: 未知")
         self.phase_label.setText(f"当前阶段: {payload['phase']}")
         self.dir_label.setText(f"目录: 已扫描 {payload['scanned_dirs']} / 待扫描 {payload['pending_dirs']}")
         phase = payload["phase"]
