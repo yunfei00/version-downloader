@@ -1,0 +1,11 @@
+[project]
+name = "version-downloader"
+version = "0.1.0"
+requires-python = ">=3.11,<3.12"
+dependencies = ["PySide6", "requests", "beautifulsoup4"]
+
+[dependency-groups]
+dev = ["pyinstaller"]
+
+[tool.uv]
+package = false
