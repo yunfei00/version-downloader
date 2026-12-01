@@ -32,6 +32,9 @@ jobs:
       - name: Check imports
         run: uv run python -c "import PySide6, requests, bs4"
 
+      - name: Regression tests
+        run: uv run python -m unittest discover -s tests -v
+
       - name: Build exe
         run: |
           uv run pyinstaller --noconfirm --onefile --windowed --name VersionDownloader --collect-all PySide6 main.py

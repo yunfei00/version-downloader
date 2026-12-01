@@ -3,8 +3,8 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QThread, Qt
-from PySide6.QtWidgets import QAbstractItemView, QCheckBox, QFileDialog, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QProgressBar, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget
+from PySide6.QtCore import QThread, Qt, QSettings
+from PySide6.QtWidgets import QAbstractItemView, QCheckBox, QFileDialog, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QProgressBar, QSpinBox, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget
 
 from app.models import DownloadTask
 from app.workers import DownloadManagerWorker
@@ -19,7 +19,9 @@ class MainWindow(QMainWindow):
         self.worker_thread: QThread | None = None
         self.worker: DownloadManagerWorker | None = None
         self._download_start_at: float | None = None
+        self._settings = QSettings('VersionDownloader', 'VersionDownloader')
         self._build_ui()
+        self._restore_settings()
 
     def _build_ui(self) -> None:
         root = QWidget(self)
@@ -49,6 +51,12 @@ class MainWindow(QMainWindow):
         cfg_layout.addWidget(ca_btn, 3, 2)
         self.ssl_check.toggled.connect(self.ca_edit.setEnabled)
         self.ssl_check.toggled.connect(ca_btn.setEnabled)
+        self.concurrent_spin = QSpinBox()
+        self.concurrent_spin.setRange(1, 8)
+        self.concurrent_spin.setValue(4)
+        self.concurrent_spin.setSuffix(" 线程")
+        cfg_layout.addWidget(QLabel("同时下载文件数"), 4, 0)
+        cfg_layout.addWidget(self.concurrent_spin, 4, 1)
         self._scan_config = None
         self._active_config = None
         layout.addWidget(cfg_box)
@@ -77,7 +85,8 @@ class MainWindow(QMainWindow):
         self.elapsed_label = QLabel("已用时间: 00:00:00")
         self.eta_label = QLabel("预计剩余时间: 未知")
         self.phase_label = QLabel("当前阶段: 待命")
-        labels = [self.file_count_label, self.total_size_label, self.downloaded_size_label, self.speed_label, self.elapsed_label, self.eta_label, self.phase_label]
+        self.dir_label = QLabel("目录: 已扫描 0 / 待扫描 0")
+        labels = [self.dir_label, self.file_count_label, self.total_size_label, self.downloaded_size_label, self.speed_label, self.elapsed_label, self.eta_label, self.phase_label]
         for i, lb in enumerate(labels):
             stats.addWidget(lb, i // 3, i % 3)
         layout.addLayout(stats)
@@ -113,12 +122,29 @@ class MainWindow(QMainWindow):
             self.tasks.clear(); self.table.setRowCount(0)
             mode = "scan_then_download"
         self._active_config = config
+        self._save_settings()
         if save_dir:
             Path(save_dir).mkdir(parents=True, exist_ok=True)
 
+        self.log_edit.clear()
+        self.total_progress.setRange(0, 100)
+        self.total_progress.setValue(0)
+        self.total_progress.setFormat("%p%")
+        self.update_stats(dict(file_count=len(self.tasks), known_total_bytes=0, unknown_files=len(self.tasks), downloaded_bytes=0, speed_bps=0, elapsed_seconds=0, eta_seconds=None, phase="准备中", scanned_dirs=0, pending_dirs=0, completed_files=0, scanning=False))
+        if mode == "download_only":
+            for task in self.tasks:
+                task.status = "待下载"
+            self.table.setRowCount(0)
+            for task in self.tasks:
+                self._add_task_row(task)
+        else:
+            self._scan_config = None
+            self.tasks.clear()
+            self.table.setRowCount(0)
+        self._download_start_at = time.time() if mode != "scan_only" else None
         self.scan_btn.setEnabled(False); self.download_btn.setEnabled(False); self.cancel_btn.setEnabled(True)
         self.worker_thread = QThread(self)
-        self.worker = DownloadManagerWorker(url, self.tasks, save_dir, mode, verify=verify)
+        self.worker = DownloadManagerWorker(url, self.tasks, save_dir, mode, verify=verify, download_workers=self.concurrent_spin.value())
         self.worker.moveToThread(self.worker_thread)
         self.worker_thread.started.connect(self.worker.run)
         self.worker.tasks_ready.connect(self.on_tasks_ready)
@@ -134,7 +160,6 @@ class MainWindow(QMainWindow):
         self.worker_thread.start()
 
     def scan_directories(self) -> None:
-        self.tasks.clear(); self.table.setRowCount(0)
         self._run_worker("scan_only")
 
     def start_download(self) -> None:
@@ -143,7 +168,6 @@ class MainWindow(QMainWindow):
             self._run_worker("scan_then_download")
         else:
             self._run_worker("download_only")
-        self._download_start_at = time.time()
 
     def cancel_current(self) -> None:
         if self.worker:
@@ -159,7 +183,6 @@ class MainWindow(QMainWindow):
 
     def on_finished(self) -> None:
         self.scan_btn.setEnabled(True); self.download_btn.setEnabled(True); self.cancel_btn.setEnabled(False)
-        self.ssl_check.setChecked(True)
         if self._download_start_at:
             self._log(f"下载流程结束，总耗时: {self._format_duration(int(time.time()-self._download_start_at))}")
             self._download_start_at = None
@@ -196,18 +219,29 @@ class MainWindow(QMainWindow):
         self.file_count_label.setText(f"文件总数: {payload['file_count']}")
         known = self.format_size(payload['known_total_bytes'])
         unknown = payload['unknown_files']
-        total_text = known if unknown == 0 else f"{known} + {unknown} 个未知文件"
-        self.total_size_label.setText(f"总大小: {total_text}")
+        estimate = payload.get("estimated_total_bytes")
+        approximate = payload.get("size_estimated", False) or unknown > 0
+        total_text = self.format_size(estimate) if estimate is not None else known
+        if unknown:
+            total_text += f"（{unknown} 个未标注大小）"
+        self.total_size_label.setText(f"{'预计总大小' if approximate else '总大小'}: {total_text}")
         self.downloaded_size_label.setText(f"已下载大小: {self.format_size(payload['downloaded_bytes'])}")
         speed = payload['speed_bps']
         self.speed_label.setText(f"当前速度: {self.format_size(int(speed))}/s" if speed > 0 else "当前速度: 未知")
         self.elapsed_label.setText(f"已用时间: {self._format_duration(payload['elapsed_seconds'])}")
         eta = payload['eta_seconds']
-        self.eta_label.setText(f"预计剩余时间: {self._format_duration(eta)}" if eta is not None else "预计剩余时间: 未知")
+        self.eta_label.setText(f"预计剩余时间: 约 {self._format_duration(eta)}" if eta is not None else "预计剩余时间: 未知")
         self.phase_label.setText(f"当前阶段: {payload['phase']}")
-        total = payload['known_total_bytes']
-        if total > 0:
-            self.total_progress.setValue(min(100, int(payload['downloaded_bytes'] * 100 / total)))
+        self.dir_label.setText(f"目录: 已扫描 {payload['scanned_dirs']} / 待扫描 {payload['pending_dirs']}")
+        phase = payload["phase"]
+        if phase == "扫描中":
+            self.total_progress.setRange(0, 0)
+        else:
+            self.total_progress.setRange(0, 100)
+            count = payload["file_count"]
+            progress = int(100 * payload["completed_files"] / count) if count else 0
+            self.total_progress.setValue(100 if phase == "已完成" else min(99, progress))
+            self.total_progress.setFormat("扫描完成" if phase == "扫描完成" else "%p%")
 
     def _focus_row(self, row: int) -> None:
         if 0 <= row < self.table.rowCount():
@@ -215,14 +249,41 @@ class MainWindow(QMainWindow):
             item = self.table.item(row, 0)
             if item: self.table.scrollToItem(item, QAbstractItemView.PositionAtCenter)
 
+    def _restore_settings(self) -> None:
+        self.url_edit.setText(self._settings.value("url", "", type=str))
+        self.save_edit.setText(self._settings.value("save_dir", "", type=str))
+        self.ca_edit.setText(self._settings.value("ca_path", "", type=str))
+        self.ssl_check.setChecked(self._settings.value("ssl_verify", True, type=bool))
+        self.concurrent_spin.setValue(self._settings.value("download_workers", 4, type=int))
+        self.concurrent_spin.valueChanged.connect(self._save_settings)
+        self.url_edit.editingFinished.connect(self._save_settings)
+        self.save_edit.editingFinished.connect(self._save_settings)
+        self.ca_edit.editingFinished.connect(self._save_settings)
+        self.ssl_check.toggled.connect(self._save_settings)
+
+    def _save_settings(self, *_args) -> None:
+        self._settings.setValue("url", self.url_edit.text().strip())
+        self._settings.setValue("save_dir", self.save_edit.text().strip())
+        self._settings.setValue("ca_path", self.ca_edit.text().strip())
+        self._settings.setValue("ssl_verify", self.ssl_check.isChecked())
+        self._settings.setValue("download_workers", self.concurrent_spin.value())
+        self._settings.sync()
+
+    def closeEvent(self, event) -> None:
+        self._save_settings()
+        super().closeEvent(event)
+
     def select_ca(self) -> None:
-        filename, _ = QFileDialog.getOpenFileName(self, "选择 CA 证书", "", "Certificates (*.pem *.crt *.cer);;All files (*)")
+        filename, _ = QFileDialog.getOpenFileName(self, "选择 CA 证书", self.ca_edit.text() or self.save_edit.text(), "Certificates (*.pem *.crt *.cer);;All files (*)")
         if filename:
             self.ca_edit.setText(filename)
+            self._save_settings()
 
     def select_save_dir(self) -> None:
-        directory = QFileDialog.getExistingDirectory(self, "选择保存目录")
-        if directory: self.save_edit.setText(directory)
+        directory = QFileDialog.getExistingDirectory(self, "选择保存目录", self.save_edit.text() if Path(self.save_edit.text()).is_dir() else str(Path.home()))
+        if directory:
+            self.save_edit.setText(directory)
+            self._save_settings()
 
     @staticmethod
     def format_size(size_bytes: int | None) -> str:
