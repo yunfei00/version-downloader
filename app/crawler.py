@@ -3,7 +3,6 @@ from __future__ import annotations
 from collections import deque
 from urllib.parse import parse_qs, unquote, urldefrag, urljoin, urlparse
 
-import requests
 from app.tls import TLSClient
 from bs4 import BeautifulSoup
 
@@ -17,68 +16,58 @@ class DirectoryCrawler:
         self.timeout = timeout
         self.client = client or TLSClient()
 
-    def crawl(self, base_url: str, should_cancel, log_callback):
+    def crawl(self, base_url, should_cancel, log_callback, progress_callback=lambda *args: None):
+        from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
         normalized = base_url if base_url.endswith("/") else f"{base_url}/"
         root = urlparse(normalized)
-        queue: deque[str] = deque([normalized])
-        visited_dirs: set[str] = set()
-        seen_files: set[str] = set()
-        files: list[dict] = []
+        queue = deque([normalized])
+        seen_dirs = {normalized}
+        seen_files = set()
+        files = []
+        completed = 0
 
-        while queue:
-            if should_cancel():
-                raise CrawlCancelled("扫描已取消")
+        def scan(url):
+            with self.client.request("GET", url, timeout=self.timeout) as response:
+                response.raise_for_status()
+                if not any(t in response.headers.get("Content-Type", "") for t in ("text/html", "application/xhtml")):
+                    return []
+                return [(link["href"].strip(), response.url) for link in BeautifulSoup(response.text, "html.parser").find_all("a", href=True)]
 
-            current_url = self._normalize_url(queue.popleft())
-            if current_url in visited_dirs:
-                continue
-            visited_dirs.add(current_url)
-
-            log_callback(f"扫描目录: {current_url}")
-            response = self.client.request("GET", current_url, timeout=self.timeout)
-            response.raise_for_status()
-            content_type = response.headers.get("Content-Type", "")
-            if "text/html" not in content_type and "application/xhtml" not in content_type:
-                continue
-
-            soup = BeautifulSoup(response.text, "html.parser")
-            for link in soup.find_all("a", href=True):
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            pending = {}
+            while queue or pending:
                 if should_cancel():
+                    for future in pending:
+                        future.cancel()
                     raise CrawlCancelled("扫描已取消")
-
-                href = link["href"].strip()
-                if not href or href == "#":
-                    continue
-                if self._should_skip_href(href):
-                    continue
-
-                absolute = self._normalize_url(urljoin(current_url, href))
-                parsed = urlparse(absolute)
-
-                if parsed.scheme not in ("http", "https"):
-                    continue
-                if parsed.netloc != root.netloc:
-                    continue
-                if not parsed.path.startswith(root.path):
-                    continue
-
-                rel_path = unquote(parsed.path[len(root.path):]).lstrip("/")
-                if not rel_path:
-                    continue
-
-                if parsed.path.endswith("/"):
-                    if absolute not in visited_dirs:
-                        queue.append(absolute)
-                    continue
-
-                if absolute in seen_files:
-                    continue
-
-                seen_files.add(absolute)
-                size = self._fetch_content_length(absolute)
-                files.append({"relative_path": rel_path, "url": absolute, "size": size})
-                log_callback(f"发现文件: {rel_path}")
-
+                while queue and len(pending) < 4:
+                    url = queue.popleft()
+                    log_callback(f"扫描目录: {url}")
+                    pending[pool.submit(scan, url)] = url
+                done, _ = wait(pending, timeout=0.2, return_when=FIRST_COMPLETED)
+                for future in done:
+                    pending.pop(future)
+                    for href, current_url in future.result():
+                        if should_cancel():
+                            raise CrawlCancelled("扫描已取消")
+                        if not href or href == "#" or self._should_skip_href(href):
+                            continue
+                        absolute = self._normalize_url(urljoin(current_url, href))
+                        parsed = urlparse(absolute)
+                        if parsed.scheme != root.scheme or parsed.netloc != root.netloc or not parsed.path.startswith(root.path):
+                            continue
+                        rel_path = unquote(parsed.path[len(root.path):]).lstrip("/")
+                        if not rel_path:
+                            continue
+                        if parsed.path.endswith("/"):
+                            if absolute not in seen_dirs:
+                                seen_dirs.add(absolute)
+                                queue.append(absolute)
+                        elif absolute not in seen_files:
+                            seen_files.add(absolute)
+                            files.append({"relative_path": rel_path, "url": absolute, "size": None})
+                    completed += 1
+                progress_callback(len(files), completed, len(queue) + len(pending))
         files.sort(key=lambda item: item["relative_path"])
         return files
 
@@ -102,23 +91,3 @@ class DirectoryCrawler:
             return True
         return False
 
-    def _fetch_content_length(self, url: str) -> int | None:
-        try:
-            response = self.client.request("HEAD", url, timeout=self.timeout)
-            response.raise_for_status()
-        except requests.exceptions.SSLError:
-            raise
-        except requests.RequestException:
-            return None
-
-        content_length = response.headers.get("Content-Length")
-        if not content_length:
-            return None
-
-        try:
-            size = int(content_length)
-            return size if size >= 0 else None
-        except ValueError:
-            return None
-
-        return None
