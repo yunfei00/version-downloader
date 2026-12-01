@@ -3,7 +3,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QThread, Qt
+from PySide6.QtCore import QThread, Qt, QSettings
 from PySide6.QtWidgets import QAbstractItemView, QCheckBox, QFileDialog, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QProgressBar, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget
 
 from app.models import DownloadTask
@@ -19,7 +19,9 @@ class MainWindow(QMainWindow):
         self.worker_thread: QThread | None = None
         self.worker: DownloadManagerWorker | None = None
         self._download_start_at: float | None = None
+        self._settings = QSettings('VersionDownloader', 'VersionDownloader')
         self._build_ui()
+        self._restore_settings()
 
     def _build_ui(self) -> None:
         root = QWidget(self)
@@ -114,6 +116,7 @@ class MainWindow(QMainWindow):
             self.tasks.clear(); self.table.setRowCount(0)
             mode = "scan_then_download"
         self._active_config = config
+        self._save_settings()
         if save_dir:
             Path(save_dir).mkdir(parents=True, exist_ok=True)
 
@@ -174,7 +177,6 @@ class MainWindow(QMainWindow):
 
     def on_finished(self) -> None:
         self.scan_btn.setEnabled(True); self.download_btn.setEnabled(True); self.cancel_btn.setEnabled(False)
-        self.ssl_check.setChecked(True)
         if self._download_start_at:
             self._log(f"下载流程结束，总耗时: {self._format_duration(int(time.time()-self._download_start_at))}")
             self._download_start_at = None
@@ -241,14 +243,38 @@ class MainWindow(QMainWindow):
             item = self.table.item(row, 0)
             if item: self.table.scrollToItem(item, QAbstractItemView.PositionAtCenter)
 
+    def _restore_settings(self) -> None:
+        self.url_edit.setText(self._settings.value("url", "", type=str))
+        self.save_edit.setText(self._settings.value("save_dir", "", type=str))
+        self.ca_edit.setText(self._settings.value("ca_path", "", type=str))
+        self.ssl_check.setChecked(self._settings.value("ssl_verify", True, type=bool))
+        self.url_edit.editingFinished.connect(self._save_settings)
+        self.save_edit.editingFinished.connect(self._save_settings)
+        self.ca_edit.editingFinished.connect(self._save_settings)
+        self.ssl_check.toggled.connect(self._save_settings)
+
+    def _save_settings(self, *_args) -> None:
+        self._settings.setValue("url", self.url_edit.text().strip())
+        self._settings.setValue("save_dir", self.save_edit.text().strip())
+        self._settings.setValue("ca_path", self.ca_edit.text().strip())
+        self._settings.setValue("ssl_verify", self.ssl_check.isChecked())
+        self._settings.sync()
+
+    def closeEvent(self, event) -> None:
+        self._save_settings()
+        super().closeEvent(event)
+
     def select_ca(self) -> None:
-        filename, _ = QFileDialog.getOpenFileName(self, "选择 CA 证书", "", "Certificates (*.pem *.crt *.cer);;All files (*)")
+        filename, _ = QFileDialog.getOpenFileName(self, "选择 CA 证书", self.ca_edit.text() or self.save_edit.text(), "Certificates (*.pem *.crt *.cer);;All files (*)")
         if filename:
             self.ca_edit.setText(filename)
+            self._save_settings()
 
     def select_save_dir(self) -> None:
-        directory = QFileDialog.getExistingDirectory(self, "选择保存目录")
-        if directory: self.save_edit.setText(directory)
+        directory = QFileDialog.getExistingDirectory(self, "选择保存目录", self.save_edit.text() if Path(self.save_edit.text()).is_dir() else str(Path.home()))
+        if directory:
+            self.save_edit.setText(directory)
+            self._save_settings()
 
     @staticmethod
     def format_size(size_bytes: int | None) -> str:
