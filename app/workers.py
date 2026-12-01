@@ -3,6 +3,7 @@ from __future__ import annotations
 import time
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from threading import Lock
+from collections import deque
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal, Slot
@@ -104,6 +105,14 @@ class DownloadManagerWorker(QObject):
         with self._lock:
             self._downloaded_bytes += chunk_len
 
+    @staticmethod
+    def _retryable(exc):
+        if isinstance(exc, requests.exceptions.HTTPError):
+            code = exc.response.status_code if exc.response is not None else None
+            return code in (408, 429, 500, 502, 503, 504)
+        return isinstance(exc, (requests.exceptions.Timeout, requests.exceptions.ConnectionError,
+                                requests.exceptions.ChunkedEncodingError))
+
     def _download_one(self, task):
         return self.downloader.download(
             task=task, root_dir=self.save_root,
@@ -144,34 +153,58 @@ class DownloadManagerWorker(QObject):
                 self._emit_stats("下载中", force=True)
                 self.log.emit(f"并发下载线程数: {self.download_workers}")
                 with ThreadPoolExecutor(max_workers=self.download_workers) as pool:
-                    iterator = iter(self.tasks)
+                    queue = deque((task, 0) for task in self.tasks)
                     pending = {}
+                    delayed = []
+                    succeeded = skipped = 0
+
                     def schedule():
+                        while queue and len(pending) < self.download_workers and not self._should_cancel():
+                            task, attempts = queue.popleft()
+                            self.item_status.emit(task.index, "下载中" if attempts == 0 else f"重试中 ({attempts}/3)")
+                            pending[pool.submit(self._download_one, task)] = (task, attempts)
+
+                    schedule()
+                    while pending or queue or delayed:
                         if self._should_cancel():
-                            return
-                        task = next(iterator, None)
-                        if task is not None:
-                            self.item_status.emit(task.index, "下载中")
-                            pending[pool.submit(self._download_one, task)] = task
-                    for _ in range(self.download_workers):
+                            queue.clear()
+                            delayed.clear()
+                        now = time.monotonic()
+                        ready = [entry for entry in delayed if entry[0] <= now]
+                        delayed = [entry for entry in delayed if entry[0] > now]
+                        for _, task, attempts in ready:
+                            queue.append((task, attempts))
                         schedule()
-                    while pending:
+                        if not pending:
+                            if delayed and not self._should_cancel():
+                                time.sleep(min(0.2, max(0, min(x[0] for x in delayed) - time.monotonic())))
+                            continue
                         done, _ = wait(pending, timeout=0.2, return_when=FIRST_COMPLETED)
                         for future in done:
-                            task = pending.pop(future)
+                            task, attempts = pending.pop(future)
                             try:
                                 status, _ = future.result()
                             except DownloadCancelled:
                                 status = "已取消"
                             except Exception as exc:
+                                if not self._should_cancel() and attempts < 3 and self._retryable(exc):
+                                    next_attempt = attempts + 1
+                                    delay = 2 ** next_attempt
+                                    self.log.emit(f"下载异常 {task.relative_path}: {exc}; {delay} 秒后重试 ({next_attempt}/3)")
+                                    self.item_status.emit(task.index, f"等待重试 ({next_attempt}/3)")
+                                    delayed.append((time.monotonic() + delay, task, next_attempt))
+                                    continue
                                 status = "失败"
                                 self._failures += 1
                                 self.log.emit(f"下载失败 {task.relative_path}: {exc}")
                             self._completed_files += 1
                             self.item_status.emit(task.index, status)
-                            if not self._should_cancel():
-                                schedule()
+                            if status == "已完成":
+                                succeeded += 1
+                            elif status == "已跳过":
+                                skipped += 1
                         self._emit_stats("下载中", force=bool(done))
+                    self.log.emit(f"下载汇总: 成功 {succeeded}，跳过 {skipped}，失败 {self._failures}")
                     if self._should_cancel():
                         self._emit_stats("已取消", force=True)
                         return
