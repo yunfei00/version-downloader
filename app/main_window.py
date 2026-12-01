@@ -77,7 +77,8 @@ class MainWindow(QMainWindow):
         self.elapsed_label = QLabel("已用时间: 00:00:00")
         self.eta_label = QLabel("预计剩余时间: 未知")
         self.phase_label = QLabel("当前阶段: 待命")
-        labels = [self.file_count_label, self.total_size_label, self.downloaded_size_label, self.speed_label, self.elapsed_label, self.eta_label, self.phase_label]
+        self.dir_label = QLabel("目录: 已扫描 0 / 待扫描 0")
+        labels = [self.dir_label, self.file_count_label, self.total_size_label, self.downloaded_size_label, self.speed_label, self.elapsed_label, self.eta_label, self.phase_label]
         for i, lb in enumerate(labels):
             stats.addWidget(lb, i // 3, i % 3)
         layout.addLayout(stats)
@@ -116,6 +117,22 @@ class MainWindow(QMainWindow):
         if save_dir:
             Path(save_dir).mkdir(parents=True, exist_ok=True)
 
+        self.log_edit.clear()
+        self.total_progress.setRange(0, 100)
+        self.total_progress.setValue(0)
+        self.total_progress.setFormat("%p%")
+        self.update_stats(dict(file_count=len(self.tasks), known_total_bytes=0, unknown_files=len(self.tasks), downloaded_bytes=0, speed_bps=0, elapsed_seconds=0, eta_seconds=None, phase="准备中", scanned_dirs=0, pending_dirs=0, completed_files=0, scanning=False))
+        if mode == "download_only":
+            for task in self.tasks:
+                task.status = "待下载"
+            self.table.setRowCount(0)
+            for task in self.tasks:
+                self._add_task_row(task)
+        else:
+            self._scan_config = None
+            self.tasks.clear()
+            self.table.setRowCount(0)
+        self._download_start_at = time.time() if mode != "scan_only" else None
         self.scan_btn.setEnabled(False); self.download_btn.setEnabled(False); self.cancel_btn.setEnabled(True)
         self.worker_thread = QThread(self)
         self.worker = DownloadManagerWorker(url, self.tasks, save_dir, mode, verify=verify)
@@ -134,7 +151,6 @@ class MainWindow(QMainWindow):
         self.worker_thread.start()
 
     def scan_directories(self) -> None:
-        self.tasks.clear(); self.table.setRowCount(0)
         self._run_worker("scan_only")
 
     def start_download(self) -> None:
@@ -143,7 +159,6 @@ class MainWindow(QMainWindow):
             self._run_worker("scan_then_download")
         else:
             self._run_worker("download_only")
-        self._download_start_at = time.time()
 
     def cancel_current(self) -> None:
         if self.worker:
@@ -205,9 +220,16 @@ class MainWindow(QMainWindow):
         eta = payload['eta_seconds']
         self.eta_label.setText(f"预计剩余时间: {self._format_duration(eta)}" if eta is not None else "预计剩余时间: 未知")
         self.phase_label.setText(f"当前阶段: {payload['phase']}")
-        total = payload['known_total_bytes']
-        if total > 0:
-            self.total_progress.setValue(min(100, int(payload['downloaded_bytes'] * 100 / total)))
+        self.dir_label.setText(f"目录: 已扫描 {payload['scanned_dirs']} / 待扫描 {payload['pending_dirs']}")
+        phase = payload["phase"]
+        if phase == "扫描中":
+            self.total_progress.setRange(0, 0)
+        else:
+            self.total_progress.setRange(0, 100)
+            count = payload["file_count"]
+            progress = int(100 * payload["completed_files"] / count) if count else 0
+            self.total_progress.setValue(100 if phase == "已完成" else min(99, progress))
+            self.total_progress.setFormat("扫描完成" if phase == "扫描完成" else "%p%")
 
     def _focus_row(self, row: int) -> None:
         if 0 <= row < self.table.rowCount():
