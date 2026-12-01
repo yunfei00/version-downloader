@@ -8,6 +8,8 @@ from PySide6.QtCore import QObject, Signal, Slot
 from app.crawler import CrawlCancelled, DirectoryCrawler
 from app.downloader import DownloadCancelled, FileDownloader
 from app.models import DownloadTask
+from app.tls import TLSClient
+import requests
 
 
 class DownloadManagerWorker(QObject):
@@ -20,15 +22,17 @@ class DownloadManagerWorker(QObject):
     error = Signal(str)
     finished = Signal()
 
-    def __init__(self, base_url: str, tasks: list[DownloadTask], save_dir: str, run_mode: str) -> None:
+    def __init__(self, base_url: str, tasks: list[DownloadTask], save_dir: str, run_mode: str, verify: bool | str = True) -> None:
         super().__init__()
         self.base_url = base_url
         self.tasks = tasks
         self.save_root = Path(save_dir) if save_dir else Path(".")
         self.run_mode = run_mode
         self._cancelled = False
-        self.crawler = DirectoryCrawler()
-        self.downloader = FileDownloader()
+        self.verify = verify
+        client = TLSClient(base_url, verify)
+        self.crawler = DirectoryCrawler(client=client)
+        self.downloader = FileDownloader(client=client)
         self._downloaded_bytes = 0
         self._start_time = 0.0
         self._last_emit = 0.0
@@ -72,6 +76,7 @@ class DownloadManagerWorker(QObject):
     @Slot()
     def run(self) -> None:
         phase = "待命"
+        self.log.emit("SSL: " + ("警告：本次任务跳过证书验证" if self.verify is False else "证书验证已开启"))
         try:
             if self.run_mode in ("scan_only", "scan_then_download"):
                 phase = "扫描中"
@@ -118,6 +123,9 @@ class DownloadManagerWorker(QObject):
         except DownloadCancelled as exc:
             self.log.emit(str(exc))
             self._emit_stats("已取消", force=True)
+        except requests.exceptions.SSLError as exc:
+            self.error.emit(f"SSL 校验失败: {exc}\n请检查服务器证书链或选择可信 CA 证书；不会自动关闭校验。")
+            self._emit_stats("失败", force=True)
         except Exception as exc:  # noqa: BLE001
             self.error.emit(f"{phase}失败: {exc}")
             self._emit_stats("失败", force=True)

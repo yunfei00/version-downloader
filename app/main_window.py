@@ -4,7 +4,7 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QThread, Qt
-from PySide6.QtWidgets import QAbstractItemView, QFileDialog, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QProgressBar, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QAbstractItemView, QCheckBox, QFileDialog, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QProgressBar, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget
 
 from app.models import DownloadTask
 from app.workers import DownloadManagerWorker
@@ -37,6 +37,20 @@ class MainWindow(QMainWindow):
         cfg_layout.addWidget(QLabel("保存目录"), 1, 0)
         cfg_layout.addWidget(self.save_edit, 1, 1)
         cfg_layout.addWidget(browse_btn, 1, 2)
+        self.ssl_check = QCheckBox("验证 SSL 证书（推荐）")
+        self.ssl_check.setChecked(True)
+        self.ca_edit = QLineEdit()
+        self.ca_edit.setPlaceholderText("可选：公司 CA PEM 证书路径")
+        ca_btn = QPushButton("选择证书")
+        ca_btn.clicked.connect(self.select_ca)
+        cfg_layout.addWidget(self.ssl_check, 2, 1, 1, 2)
+        cfg_layout.addWidget(QLabel("CA 证书"), 3, 0)
+        cfg_layout.addWidget(self.ca_edit, 3, 1)
+        cfg_layout.addWidget(ca_btn, 3, 2)
+        self.ssl_check.toggled.connect(self.ca_edit.setEnabled)
+        self.ssl_check.toggled.connect(ca_btn.setEnabled)
+        self._scan_config = None
+        self._active_config = None
         layout.addWidget(cfg_box)
 
         btn_layout = QHBoxLayout()
@@ -85,12 +99,26 @@ class MainWindow(QMainWindow):
         save_dir = self.save_edit.text().strip()
         if mode != "scan_only" and not save_dir:
             QMessageBox.warning(self, "提示", "请选择保存目录"); return
+        verify = self.ca_edit.text().strip() or True
+        if not self.ssl_check.isChecked():
+            verify = False
+            if QMessageBox.question(self, "SSL 安全警告",
+                    f"仅本次任务忽略 {url} 的证书校验。文件可能被篡改，是否继续？",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
+        elif isinstance(verify, str) and not Path(verify).is_file():
+            QMessageBox.warning(self, "提示", "CA 证书文件不存在"); return
+        config = (url, verify)
+        if mode == "download_only" and config != self._scan_config:
+            self.tasks.clear(); self.table.setRowCount(0)
+            mode = "scan_then_download"
+        self._active_config = config
         if save_dir:
             Path(save_dir).mkdir(parents=True, exist_ok=True)
 
         self.scan_btn.setEnabled(False); self.download_btn.setEnabled(False); self.cancel_btn.setEnabled(True)
         self.worker_thread = QThread(self)
-        self.worker = DownloadManagerWorker(url, self.tasks, save_dir, mode)
+        self.worker = DownloadManagerWorker(url, self.tasks, save_dir, mode, verify=verify)
         self.worker.moveToThread(self.worker_thread)
         self.worker_thread.started.connect(self.worker.run)
         self.worker.tasks_ready.connect(self.on_tasks_ready)
@@ -123,6 +151,7 @@ class MainWindow(QMainWindow):
 
     def on_tasks_ready(self, tasks: list[DownloadTask]) -> None:
         self.tasks = tasks
+        self._scan_config = self._active_config
         self.table.setRowCount(0)
         for task in tasks:
             self._add_task_row(task)
@@ -130,6 +159,7 @@ class MainWindow(QMainWindow):
 
     def on_finished(self) -> None:
         self.scan_btn.setEnabled(True); self.download_btn.setEnabled(True); self.cancel_btn.setEnabled(False)
+        self.ssl_check.setChecked(True)
         if self._download_start_at:
             self._log(f"下载流程结束，总耗时: {self._format_duration(int(time.time()-self._download_start_at))}")
             self._download_start_at = None
@@ -184,6 +214,11 @@ class MainWindow(QMainWindow):
             self.table.selectRow(row)
             item = self.table.item(row, 0)
             if item: self.table.scrollToItem(item, QAbstractItemView.PositionAtCenter)
+
+    def select_ca(self) -> None:
+        filename, _ = QFileDialog.getOpenFileName(self, "选择 CA 证书", "", "Certificates (*.pem *.crt *.cer);;All files (*)")
+        if filename:
+            self.ca_edit.setText(filename)
 
     def select_save_dir(self) -> None:
         directory = QFileDialog.getExistingDirectory(self, "选择保存目录")
