@@ -4,6 +4,7 @@ from collections import deque
 from urllib.parse import parse_qs, unquote, urldefrag, urljoin, urlparse
 
 import requests
+from app.tls import TLSClient
 from bs4 import BeautifulSoup
 
 
@@ -12,8 +13,9 @@ class CrawlCancelled(Exception):
 
 
 class DirectoryCrawler:
-    def __init__(self, timeout: tuple[int, int] = (8, 20)) -> None:
+    def __init__(self, timeout: tuple[int, int] = (8, 20), client: TLSClient | None = None) -> None:
         self.timeout = timeout
+        self.client = client or TLSClient()
 
     def crawl(self, base_url: str, should_cancel, log_callback):
         normalized = base_url if base_url.endswith("/") else f"{base_url}/"
@@ -33,7 +35,7 @@ class DirectoryCrawler:
             visited_dirs.add(current_url)
 
             log_callback(f"扫描目录: {current_url}")
-            response = requests.get(current_url, timeout=self.timeout)
+            response = self.client.request("GET", current_url, timeout=self.timeout)
             response.raise_for_status()
             content_type = response.headers.get("Content-Type", "")
             if "text/html" not in content_type and "application/xhtml" not in content_type:
@@ -102,8 +104,10 @@ class DirectoryCrawler:
 
     def _fetch_content_length(self, url: str) -> int | None:
         try:
-            response = requests.head(url, allow_redirects=True, timeout=self.timeout)
+            response = self.client.request("HEAD", url, timeout=self.timeout)
             response.raise_for_status()
+        except requests.exceptions.SSLError:
+            raise
         except requests.RequestException:
             return None
 
