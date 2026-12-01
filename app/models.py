@@ -12,6 +12,7 @@ class DownloadTask:
     size: int | None = None
     status: str = "待下载"
     progress: int = 0
+    size_confirmed: bool = False
 
     def local_path(self, root_dir: Path) -> Path:
         return root_dir.joinpath(*Path(self.relative_path).parts)
