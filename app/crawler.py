@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from collections import deque
+import re
+from bs4 import NavigableString
 from urllib.parse import parse_qs, unquote, urldefrag, urljoin, urlparse
 
 from app.tls import TLSClient
@@ -31,7 +33,7 @@ class DirectoryCrawler:
                 response.raise_for_status()
                 if not any(t in response.headers.get("Content-Type", "") for t in ("text/html", "application/xhtml")):
                     return []
-                return [(link["href"].strip(), response.url) for link in BeautifulSoup(response.text, "html.parser").find_all("a", href=True)]
+                return [(link["href"].strip(), response.url, self._listing_size(link)) for link in BeautifulSoup(response.text, "html.parser").find_all("a", href=True)]
 
         with ThreadPoolExecutor(max_workers=4) as pool:
             pending = {}
@@ -47,7 +49,7 @@ class DirectoryCrawler:
                 done, _ = wait(pending, timeout=0.2, return_when=FIRST_COMPLETED)
                 for future in done:
                     pending.pop(future)
-                    for href, current_url in future.result():
+                    for href, current_url, size in future.result():
                         if should_cancel():
                             raise CrawlCancelled("扫描已取消")
                         if not href or href == "#" or self._should_skip_href(href):
@@ -65,9 +67,9 @@ class DirectoryCrawler:
                                 queue.append(absolute)
                         elif absolute not in seen_files:
                             seen_files.add(absolute)
-                            files.append({"relative_path": rel_path, "url": absolute, "size": None})
+                            files.append({"relative_path": rel_path, "url": absolute, "size": size})
                     completed += 1
-                progress_callback(len(files), completed, len(queue) + len(pending))
+                progress_callback(len(files), completed, len(queue) + len(pending), sum(f['size'] or 0 for f in files), sum(f['size'] is None for f in files))
         files.sort(key=lambda item: item["relative_path"])
         return files
 
@@ -91,3 +93,33 @@ class DirectoryCrawler:
             return True
         return False
 
+
+    @staticmethod
+    def _listing_size(link):
+        # Apache autoindex table or preformatted listing; never parse filename digits.
+        row = link.find_parent("tr")
+        value = ""
+        if row:
+            cell = row.select_one("td.indexcolsize")
+            if cell is None:
+                cells = row.find_all("td", recursive=False)
+                if len(cells) >= 4:
+                    cell = cells[3]
+            if cell is not None:
+                value = cell.get_text(strip=True)
+        elif link.find_parent("pre"):
+            tail = ""
+            for sibling in link.next_siblings:
+                if not isinstance(sibling, NavigableString):
+                    break
+                tail += str(sibling).split("\n", 1)[0]
+                if "\n" in str(sibling):
+                    break
+            match = re.search(r"\d{2}:\d{2}\s+([\d.]+\s*[KMGTPE]?[B]?|-)\s*(?:$|\s)", tail, re.I)
+            if match:
+                value = match.group(1)
+        match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([KMGTPE]?)B?", value, re.I)
+        if not match:
+            return None
+        unit = match.group(2).upper()
+        return int(float(match.group(1)) * 1024 ** (" KMGTPE".index(unit) if unit else 0))
