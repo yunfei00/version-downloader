@@ -4,7 +4,7 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QThread, Qt, QSettings
-from PySide6.QtWidgets import QAbstractItemView, QCheckBox, QFileDialog, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QProgressBar, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QAbstractItemView, QCheckBox, QFileDialog, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QProgressBar, QSpinBox, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget
 
 from app.models import DownloadTask
 from app.workers import DownloadManagerWorker
@@ -51,6 +51,12 @@ class MainWindow(QMainWindow):
         cfg_layout.addWidget(ca_btn, 3, 2)
         self.ssl_check.toggled.connect(self.ca_edit.setEnabled)
         self.ssl_check.toggled.connect(ca_btn.setEnabled)
+        self.concurrent_spin = QSpinBox()
+        self.concurrent_spin.setRange(1, 8)
+        self.concurrent_spin.setValue(4)
+        self.concurrent_spin.setSuffix(" 线程")
+        cfg_layout.addWidget(QLabel("同时下载文件数"), 4, 0)
+        cfg_layout.addWidget(self.concurrent_spin, 4, 1)
         self._scan_config = None
         self._active_config = None
         layout.addWidget(cfg_box)
@@ -138,7 +144,7 @@ class MainWindow(QMainWindow):
         self._download_start_at = time.time() if mode != "scan_only" else None
         self.scan_btn.setEnabled(False); self.download_btn.setEnabled(False); self.cancel_btn.setEnabled(True)
         self.worker_thread = QThread(self)
-        self.worker = DownloadManagerWorker(url, self.tasks, save_dir, mode, verify=verify)
+        self.worker = DownloadManagerWorker(url, self.tasks, save_dir, mode, verify=verify, download_workers=self.concurrent_spin.value())
         self.worker.moveToThread(self.worker_thread)
         self.worker_thread.started.connect(self.worker.run)
         self.worker.tasks_ready.connect(self.on_tasks_ready)
@@ -248,6 +254,8 @@ class MainWindow(QMainWindow):
         self.save_edit.setText(self._settings.value("save_dir", "", type=str))
         self.ca_edit.setText(self._settings.value("ca_path", "", type=str))
         self.ssl_check.setChecked(self._settings.value("ssl_verify", True, type=bool))
+        self.concurrent_spin.setValue(self._settings.value("download_workers", 4, type=int))
+        self.concurrent_spin.valueChanged.connect(self._save_settings)
         self.url_edit.editingFinished.connect(self._save_settings)
         self.save_edit.editingFinished.connect(self._save_settings)
         self.ca_edit.editingFinished.connect(self._save_settings)
@@ -258,6 +266,7 @@ class MainWindow(QMainWindow):
         self._settings.setValue("save_dir", self.save_edit.text().strip())
         self._settings.setValue("ca_path", self.ca_edit.text().strip())
         self._settings.setValue("ssl_verify", self.ssl_check.isChecked())
+        self._settings.setValue("download_workers", self.concurrent_spin.value())
         self._settings.sync()
 
     def closeEvent(self, event) -> None:
